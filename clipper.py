@@ -6,6 +6,7 @@ Usage:
 """
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -19,9 +20,11 @@ from yt_dlp.utils import download_range_func
 
 import ai_pick
 import broll
+import captions as cap_ai
 import director
 import edit
 import progress
+import review as review_ai
 
 # Words that usually show up around funny / chaotic / glitchy moments
 KEYWORDS = [
@@ -261,7 +264,44 @@ def chat_scores(work, n_seconds):
     return z * 1.5 + hype * 0.5
 
 
-def build_scores(n_seconds, rms, segments, info, chat=None):
+TS_RE = re.compile(r"(?<!\d)(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?!\d)")
+
+
+def comment_array(comments, n_seconds):
+    """Viewers write timestamps like '10:45 lol'. Turn them into a per-second highlight signal: (array, hits)."""
+    arr = np.zeros(max(1, n_seconds), dtype=np.float32)
+    hits = 0
+    for c in comments:
+        w = 1.0 + math.log1p(max(0, c.get("like_count") or 0))
+        for m in TS_RE.finditer(c.get("text") or ""):
+            h, mi, sec = m.groups()
+            t = (int(h) if h else 0) * 3600 + int(mi) * 60 + int(sec)
+            if 0 <= t < n_seconds:
+                hits += 1
+                arr[max(0, t - 3): min(n_seconds, t + 6)] += w  # people point at a moment a little after it starts
+    return arr, hits
+
+
+def comment_scores(url, cookies, n_seconds, max_comments=300):
+    """Highlights pointed out by viewers in the comments (YouTube only). Returns a per-second array or None."""
+    if not is_youtube(url):
+        return None
+    try:
+        opts = {**base_opts(cookies), "skip_download": True, "getcomments": True,
+                "extractor_args": {"youtube": {"max_comments": [str(max_comments)], "comment_sort": ["top"]}}}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        arr, hits = comment_array(info.get("comments") or [], n_seconds)
+    except Exception as e:
+        print(f"  viewer comments: could not read them ({type(e).__name__})")
+        return None
+    print(f"  viewer comments: {hits} timestamps found")
+    if hits < 3:
+        return None
+    return arr / max(float(arr.max()), 1e-6) * 6.0  # at most +6, like a strong chat spike
+
+
+def build_scores(n_seconds, rms, segments, info, chat=None, comments=None):
     score = np.zeros(n_seconds, dtype=np.float32)
 
     # 1) Loudness spikes (screaming, laughing, explosions)
@@ -284,6 +324,11 @@ def build_scores(n_seconds, rms, segments, info, chat=None):
     # 4) Live chat spikes (best signal for streams)
     if chat is not None:
         score += chat
+
+    # 5) Moments viewers point at in the comments
+    if comments is not None:
+        n = min(n_seconds, len(comments))
+        score[:n] += comments[:n]
 
     return score
 
@@ -330,6 +375,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Cap,Noto Sans,74,&H0000E5FF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,5,2,2,60,60,@CAPM@,1
+Style: Sub,Noto Sans,44,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,3,1,2,70,70,@SUBM@,1
 Style: Hook,Noto Sans,64,&H00FFFFFF,&H00FFFFFF,&H00141414,&H00141414,-1,0,0,0,100,100,0,0,3,14,0,8,70,70,250,1
 
 [Events]
@@ -338,7 +384,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def ass_head(capm=230):
-    return ASS_HEAD.replace("@CAPM@", str(int(capm)))
+    return ASS_HEAD.replace("@CAPM@", str(int(capm))).replace("@SUBM@", str(int(capm) + 120))
 
 
 def ass_time(t):
@@ -385,26 +431,45 @@ EMPH_TAG = "\\fscx120\\fscy120\\1c&H0050FF&"   # bigger and orange-red
 EMPH_END = "{\\fscx100\\fscy100\\1c&H00E5FF&}"  # back to normal yellow
 
 
-def write_ass_words(path, words, length, margin=230, emphasis=()):
-    """Word-by-word captions at the bottom. words are clip-relative; emphasised words get bigger and red-orange."""
+def write_ass_words(path, words, length, margin=230, emphasis=(), emphasis_spans=(), english=None):
+    """Word-by-word captions at the bottom. words are clip-relative; emphasised words get bigger and red-orange.
+    english = one translated line per caption chunk, shown smaller above the main caption."""
     words = [w for w in words if w["start"] < length]
     if not words:
         return False
     key = lambda t: re.sub(r"\W", "", str(t)).lower()
     emph = {key(e) for e in emphasis if key(e)}
+
+    def is_hot(w):
+        mid = (w["start"] + w["end"]) / 2
+        return key(w["word"]) in emph or any(s0 - 0.15 <= mid <= s1 + 0.15 for s0, s1 in emphasis_spans)
+
     lines = []
-    for chunk in chunk_words(words):
+    for ci, chunk in enumerate(chunk_words(words)):
         t0 = chunk[0]["start"]
         t1 = min(chunk[-1]["end"], length)
         parts = []
         for i, w in enumerate(chunk):
             nxt = chunk[i + 1]["start"] if i + 1 < len(chunk) else max(w["end"], w["start"] + 0.15)
-            hot = key(w["word"]) in emph
+            hot = is_hot(w)
             parts.append("{\\k%d%s}%s%s" % (max(1, round((nxt - w["start"]) * 100)), EMPH_TAG if hot else "", ass_text(w["word"]),
                                            EMPH_END if hot else ""))
         lines.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t1 + 0.05)},Cap,,0,0,0,,{' '.join(parts)}")
+        if english and ci < len(english) and english[ci]:
+            lines.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t1 + 0.05)},Sub,,0,0,0,,{ass_text(english[ci])}")
     path.write_text(ass_head(margin) + "\n".join(lines) + "\n", encoding="utf-8")
     return True
+
+
+def write_en_srt(path, chunks, english):
+    """English subtitles as a separate .srt file (to upload to YouTube as a caption track)."""
+    lines = []
+    for i, (ch, text) in enumerate(zip(chunks, english), 1):
+        if text:
+            lines.append(f"{i}\n{srt_time(ch[0]['start'])} --> {srt_time(ch[-1]['end'] + 0.05)}\n{text}\n")
+    if lines:
+        path.write_text("\n".join(lines), encoding="utf-8")
+    return bool(lines)
 
 
 def words_to_segments(words, per=6):
@@ -908,7 +973,7 @@ def xfade_parts(cur, kept, length, style):
 
 
 def render_clip(video, outdir, name, ss, length, graph, captions=None, hook=None, broll_items=(), transitions="off", crf=19,
-                emoji_items=(), margin=230):
+                emoji_items=(), margin=230, audio_polish=False):
     """captions = ("srt"|"ass", file), hook = ass file, broll_items = [{file, at, seconds}]."""
     kept = plan_cutaways(broll_items, length)
     inputs = ["-ss", str(ss), "-t", str(length), "-i", str(Path(video).resolve())]
@@ -939,10 +1004,11 @@ def render_clip(video, outdir, name, ss, length, graph, captions=None, hook=None
         parts.append(f"[{cur}]subtitles={hook}[vh]")
         cur = "vh"
     cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(parts), "-map", f"[{cur}]", "-map", "0:a?"]
-    if transitions != "off":
-        cmd += ["-af", f"afade=t=in:st=0:d=0.3,afade=t=out:st={length - 0.3:.2f}:d=0.3"]
+    af = edit.audio_chain(audio_polish, length, transitions != "off")
+    if af:
+        cmd += ["-af", af]
     cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", str(crf), "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", f"{name}.mp4"]
+            "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", f"{name}.mp4"]
     subprocess.run(cmd, cwd=outdir, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
 
@@ -1090,7 +1156,8 @@ def short_pipeline(a, out, work):
     print("4/5 Scoring moments...")
     chat = chat_scores(work, len(rms))
     print("  chat replay:", "found" if chat is not None else "none")
-    score = build_scores(len(rms), rms, segments, info, chat)
+    cm = comment_scores(a.url, a.cookies, len(rms)) if a.comments == "on" else None
+    score = build_scores(len(rms), rms, segments, info, chat, cm)
     cands = pick_windows(score, a.length, max(a.num * 3, a.num + 4))
     attach_text(cands, segments)
     use_director = a.ai == "on" and a.director == "on"
@@ -1118,7 +1185,8 @@ def long_pipeline(a, out, work):
     rms = loudness_per_second(wav)
     chat = chat_scores(work, len(rms))
     print("  chat replay:", "found" if chat is not None else "none")
-    base = build_scores(len(rms), rms, [], info, chat)
+    cm = comment_scores(a.url, a.cookies, len(rms)) if a.comments == "on" else None
+    base = build_scores(len(rms), rms, [], info, chat, cm)
     cands = pick_windows(base, a.length, max(a.num * 3, a.num + 4))
     print(f"3/5 Transcribing the {len(cands)} best candidate moments only...")
     model = load_model(a.model)
@@ -1216,7 +1284,7 @@ def choose_window(a, p, segments):
     """Final start/end so that the EDITED clip lasts about --length seconds (never more than 59)."""
     lo, hi = p["win0"], p["win1"]
     s0, e0 = p["start"], p["end"]
-    if a.length_mode != "target":
+    if a.length_mode != "target" or p.get("fixed"):
         return s0, e0, plan_clip(a, p, segments, s0, e0)
     target = min(float(a.length), 59.0)
     peak = p.get("peak") or (s0 + e0) / 2
@@ -1274,6 +1342,148 @@ def clip_edits(a, p, segments, work, name, out):
                                              "cuts": len(pl["cuts"]), "slowmo": bool(pl["slowmo"])}
 
 
+def final_captions(a, video, ss, length, mwords, name, work, info, p):
+    """Better captions for the final clip: re-transcribe it with a stronger model, let the AI fix mistakes,
+    and translate each line to English. Returns (words, english_lines or None, notes)."""
+    words, english, notes = mwords, None, {"model": "first pass", "fixed": False, "english": False}
+    if a.captions == "off" or not mwords:
+        return words, english, notes
+    if a.caption_model != "off":
+        try:
+            fw = cap_ai.transcribe_clip(video, ss, length, a.caption_model, a.language, work, name)
+            if fw and len(fw) >= 0.4 * len(mwords):
+                words, notes["model"] = fw, a.caption_model
+            else:
+                print("    captions: the better model found too few words, kept the first transcript")
+        except Exception as e:
+            print(f"    captions: could not use the {a.caption_model} model ({type(e).__name__}: {str(e)[:100]}), kept the first transcript")
+    want_fix = a.caption_fix == "on" or a.caption_script == "roman"
+    want_en = a.english != "off"
+    if a.ai == "on" and (want_fix or want_en):
+        res = cap_ai.polish(words, chunk_words(words), info.get("title"), p.get("game"), a.caption_script, want_en)
+        if res:
+            fixed, english = res
+            if fixed:
+                words = [{**w, "word": t} for w, t in zip(words, fixed)]
+                notes["fixed"] = True
+            notes["english"] = bool(english)
+    return words, english, notes
+
+
+def make_clip(a, p, segments, work, out, n, info, fixed=None):
+    """Edit, lay out and render one clip. Returns (manifest entry, final words)."""
+    name = f"clip_{n:02}"
+    if fixed:
+        p["start"], p["end"], p["fixed"] = fixed[0], fixed[1], True
+    video, ss, length, tl, mwords, cues = clip_edits(a, p, segments, work, name, out)
+    graph, seam, used = layout_graph(a.framing, video, ss, length, cues["zoom"], a.facecam_info)
+    words, english, cnotes = final_captions(a, video, ss, length, mwords, name, work, info, p)
+    key = lambda t: re.sub(r"\W", "", str(t)).lower()
+    emph_keys = {key(e) for e in cues["emphasis"] if key(e)}
+    spans = [(w["start"], w["end"]) for w in mwords if key(w["word"]) in emph_keys]  # highlight by time, so re-spelled words still match
+    captions = None
+    show_en = english if a.english != "off" else None
+    if a.captions == "karaoke" and write_ass_words(out / f"{name}.ass", words, length, a.caption_margin, cues["emphasis"], spans, show_en):
+        captions = ("ass", f"{name}.ass")
+    elif a.captions in ("classic", "karaoke") and words:
+        (out / f"{name}.srt").write_text("", encoding="utf-8")
+        if write_srt(out / f"{name}.srt", words_to_segments(words), 0, length):
+            captions = ("srt", f"{name}.srt")  # classic style, or fallback when no word timings
+    if show_en:
+        write_en_srt(out / f"{name}.en.srt", chunk_words(words), show_en)
+    headline = p.get("headline") or make_hook_text(info.get("title"))
+    hook = None
+    if a.hook == "auto" and write_hook_ass(out / f"{name}_hook.ass", headline, seam=seam):
+        hook = f"{name}_hook.ass"
+    broll_items = []
+    if a.broll == "auto":
+        for k, b in enumerate(cues["broll"][:2], 1):
+            f = broll.fetch(b["query"], work / f"broll_{n}_{k}.mp4", b["seconds"])
+            if f:
+                broll_items.append({"file": f, "at": round(b["at"], 2), "seconds": b["seconds"], "query": b["query"]})
+    emoji_items = []
+    for e in cues["emoji"]:
+        f = edit.emoji_file(e["emoji"], work)
+        if f:
+            emoji_items.append({"file": f, "at": e["at"], "seconds": e["seconds"]})
+    render_clip(video, out, name, ss, length, graph, captions, hook, broll_items, a.transitions,
+                emoji_items=emoji_items, margin=a.caption_margin, audio_polish=(a.audio == "on"))
+    (out / f"{name}_raw.mp4").unlink(missing_ok=True)
+    entry = {
+        "file": f"{name}.mp4", "source": a.url, "source_title": info.get("title"),
+        "channel": info.get("uploader"), "source_duration": info.get("duration"),
+        "start": p["start"], "end": p["end"], "length": round(length, 1), "score": p["score"], "approved": False,
+        "virality": p.get("virality"), "virality_detail": p.get("detail"), "reason": p.get("reason"),
+        "visual": p.get("visual"), "ai_title": p.get("ai_title"), "hook": headline, "layout": used,
+        "ai_titles": p.get("titles") or ([p["ai_title"]] if p.get("ai_title") else []),
+        "ai_description": p.get("description"), "ai_tags": p.get("tags") or [], "game": p.get("game"),
+        "edits": {"cuts": cues["cuts"], "slowmo": cues["slowmo"], "zoom": bool(cues["zoom"]), "emoji": len(emoji_items),
+                  "highlighted": len(cues["emphasis"]), "audio_polish": a.audio == "on"},
+        "captions": cnotes,
+        "broll": [{"query": b["query"], "at": b["at"]} for b in broll_items],
+    }
+    return entry, words
+
+
+def review_clips(a, results, info, out, work):
+    """The AI watches every finished clip. Small problems (dead air at the start or end) are fixed once by trimming."""
+    def run_review(rs):
+        items = []
+        for r in rs:
+            e = r["entry"]
+            prev = director.make_preview(out / e["file"], work / f"review_{r['n']}.mp4", 0, e["length"], None, None)
+            lines = "\n".join(f"[{ch[0]['start']:.1f}] " + " ".join(w["word"] for w in ch) for ch in chunk_words(r["words"], 6, 3.0, 0.8))
+            items.append({"id": r["n"], "dur": e["length"], "hook": e["hook"], "lines": lines, "preview": prev})
+        return review_ai.review(items, info.get("title")) or {}
+
+    rv = run_review(results)
+    if not rv:
+        print("  quality review: not available, keeping every clip")
+        return
+    redo = []
+    for r in results:
+        v = rv.get(r["n"])
+        if not v:
+            continue
+        r["entry"]["quality"] = {**v, "fixed": False}
+        if v["verdict"] == "fix" and (v["trim_start"] >= 0.5 or v["trim_end"] >= 0.5) and not r["p"].get("fixed"):
+            redo.append((r, v))
+    for r, v in redo:
+        p = r["p"]
+        s2, e2 = p["start"] + v["trim_start"], p["end"] - v["trim_end"]
+        if e2 - s2 >= 8:
+            print(f"  clip {r['n']}: trimming {v['trim_start']}s from the start and {v['trim_end']}s from the end")
+            entry, words = make_clip(a, p, r["segments"], work, out, r["n"], info, fixed=(s2, e2))
+            r["entry"], r["words"] = entry, words
+    if redo:
+        rv2 = run_review([r for r, _ in redo])
+        for r, _ in redo:
+            v = rv2.get(r["n"])
+            if v:
+                r["entry"]["quality"] = {**v, "fixed": True}
+
+
+def apply_gate(a, results):
+    """Keep only clips good enough to post. If none is, keep the best one and mark it."""
+    for r in results:
+        q = r["entry"].get("quality")
+        if q:
+            q["passed"] = q["overall"] >= a.min_score and q["verdict"] != "drop"
+    if a.quality_gate != "on":
+        return results
+    kept = [r for r in results if r["entry"].get("quality", {}).get("passed", True)]
+    if not kept:
+        best = max(results, key=lambda r: r["entry"]["quality"]["overall"])
+        best["entry"]["quality"]["below_bar"] = True
+        print(f"  no clip reached the bar ({a.min_score}); keeping the best one, {best['entry']['file']}, marked as below the bar")
+        return [best]
+    for r in results:
+        if r not in kept:
+            q = r["entry"]["quality"]
+            print(f"  dropped {r['entry']['file']}: quality {q['overall']} ({q['verdict']}) {'; '.join(q['issues'])}")
+    return kept
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("url")
@@ -1296,6 +1506,16 @@ def main():
     ap.add_argument("--punch", default="on", choices=["on", "off"], help="zoom and slow motion on the funny moment")
     ap.add_argument("--cut-silence", default="on", choices=["on", "off"], help="remove silent gaps")
     ap.add_argument("--emoji", default="on", choices=["on", "off"], help="emoji pop-ups and highlighted words")
+    ap.add_argument("--review", default="on", choices=["on", "off"], help="AI watches each finished clip")
+    ap.add_argument("--quality-gate", default="on", choices=["on", "off"], help="drop clips below --min-score")
+    ap.add_argument("--min-score", type=int, default=60, help="lowest overall quality score that is posted")
+    ap.add_argument("--caption-model", default="medium", choices=["off", "small", "medium", "large-v3"],
+                    help="speech model used to re-transcribe each final clip for accurate captions")
+    ap.add_argument("--caption-fix", default="on", choices=["on", "off"], help="AI fixes caption mistakes")
+    ap.add_argument("--caption-script", default="keep", choices=["keep", "roman"], help="roman: write Hindi in Roman letters")
+    ap.add_argument("--english", default="off", choices=["off", "on"], help="English translation line above the captions")
+    ap.add_argument("--audio", default="on", choices=["on", "off"], help="clean speech and even loudness")
+    ap.add_argument("--comments", default="on", choices=["on", "off"], help="use timestamps in viewer comments as highlights")
     ap.add_argument("--broll", default="off", choices=["off", "auto"], help="stock footage cutaways (needs AI picking)")
     ap.add_argument("--transitions", default="off", choices=["off", "fade", "flash", "slide", "wipe", "zoom", "circle", "mix"],
                     help="fades at the ends, and the style used for stock footage cutaways")
@@ -1315,50 +1535,22 @@ def main():
     info, picks, segments = (long_pipeline if long_video else short_pipeline)(a, out, work)
 
     print("5/5 Cutting clips...")
-    manifest = []
+    results = []
     for n, p in enumerate(picks, 1):
-        progress.report(a.cut_lo + (1 - a.cut_lo) * (n - 1) / max(1, len(picks)), f"Editing clip {n} of {len(picks)}")
-        name = f"clip_{n:02}"
-        video, ss, length, tl, mwords, cues = clip_edits(a, p, segments, work, name, out)
-        graph, seam, used = layout_graph(a.framing, video, ss, length, cues["zoom"], a.facecam_info)
-        captions = None
-        if a.captions == "karaoke" and write_ass_words(out / f"{name}.ass", mwords, length, a.caption_margin, cues["emphasis"]):
-            captions = ("ass", f"{name}.ass")
-        elif a.captions in ("classic", "karaoke") and mwords:
-            (out / f"{name}.srt").write_text("", encoding="utf-8")
-            if write_srt(out / f"{name}.srt", words_to_segments(mwords), 0, length):
-                captions = ("srt", f"{name}.srt")  # classic style, or fallback when no word timings
-        headline = p.get("headline") or make_hook_text(info.get("title"))
-        hook = None
-        if a.hook == "auto" and write_hook_ass(out / f"{name}_hook.ass", headline, seam=seam):
-            hook = f"{name}_hook.ass"
-        broll_items = []
-        if a.broll == "auto":
-            for k, b in enumerate(cues["broll"][:2], 1):
-                f = broll.fetch(b["query"], work / f"broll_{n}_{k}.mp4", b["seconds"])
-                if f:
-                    broll_items.append({"file": f, "at": round(b["at"], 2), "seconds": b["seconds"], "query": b["query"]})
-        emoji_items = []
-        for e in cues["emoji"]:
-            f = edit.emoji_file(e["emoji"], work)
-            if f:
-                emoji_items.append({"file": f, "at": e["at"], "seconds": e["seconds"]})
-        render_clip(video, out, name, ss, length, graph, captions, hook, broll_items, a.transitions,
-                    emoji_items=emoji_items, margin=a.caption_margin)
-        (out / f"{name}_raw.mp4").unlink(missing_ok=True)
-        manifest.append({
-            "file": f"{name}.mp4", "source": a.url, "source_title": info.get("title"),
-            "channel": info.get("uploader"), "source_duration": info.get("duration"),
-            "start": p["start"], "end": p["end"], "length": round(length, 1), "score": p["score"], "approved": False,
-            "virality": p.get("virality"), "virality_detail": p.get("detail"), "reason": p.get("reason"),
-            "visual": p.get("visual"), "ai_title": p.get("ai_title"), "hook": headline, "layout": used,
-            "ai_titles": p.get("titles") or ([p["ai_title"]] if p.get("ai_title") else []),
-            "ai_description": p.get("description"), "ai_tags": p.get("tags") or [], "game": p.get("game"),
-            "edits": {"cuts": cues["cuts"], "slowmo": cues["slowmo"], "zoom": bool(cues["zoom"]), "emoji": len(emoji_items),
-                      "highlighted": len(cues["emphasis"])},
-            "broll": [{"query": b["query"], "at": b["at"]} for b in broll_items],
-        })
-        print(f"  {name}.mp4  ({p['start']:.1f}s-{p['end']:.1f}s, {length:.1f}s)" + (f"  virality {p['virality']}" if p.get("virality") is not None else ""))
+        progress.report(a.cut_lo + (0.96 - a.cut_lo) * (n - 1) / max(1, len(picks)), f"Editing clip {n} of {len(picks)}")
+        entry, words = make_clip(a, p, segments, work, out, n, info)
+        results.append({"n": n, "p": p, "entry": entry, "words": words, "segments": segments})
+        print(f"  {entry['file']}  ({entry['start']:.1f}s-{entry['end']:.1f}s, {entry['length']:.1f}s)" +
+              (f"  virality {p['virality']}" if p.get("virality") is not None else ""))
+    if a.review == "on" and a.ai == "on":
+        progress.report(0.96, "The AI is reviewing the finished clips")
+        review_clips(a, results, info, out, work)
+    kept = apply_gate(a, results)
+    manifest = [r["entry"] for r in kept]
+    for r in kept:
+        q = r["entry"].get("quality")
+        if q:
+            print(f"  {r['entry']['file']}: quality {q['overall']} ({q['verdict']})" + (f"; {'; '.join(q['issues'])}" if q["issues"] else ""))
     (out / "clips.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     progress.report(1.0, "Clips ready", force=True)
     print(f"Done. {len(manifest)} clips in {out}/")
