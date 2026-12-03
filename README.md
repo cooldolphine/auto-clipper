@@ -1,4 +1,4 @@
-[Uploading README.md…]()
+[README.md](https://github.com/user-attachments/files/35778811/README.md)
 # Auto Clipper
 
 Turns long videos and finished live streams into **vertical (1080×1920) YouTube Shorts**: it finds the funny moments, cuts them exactly, edits them, and writes the title, description and tags. It runs for free on **GitHub Actions** and is controlled from your phone with the companion app ([`clipper-app`](#the-companion-repo-clipper-app)).
@@ -19,18 +19,22 @@ Turns long videos and finished live streams into **vertical (1080×1920) YouTube
 8. [Layouts and the facecam](#layouts-and-the-facecam)
 9. [Clip length](#clip-length)
 10. [Edits](#edits)
-11. [AI providers](#ai-providers)
-12. [Supported sources](#supported-sources)
-13. [Outputs](#outputs)
-14. [Live progress](#live-progress)
-15. [config.json](#configjson)
-16. [Troubleshooting](#troubleshooting)
-17. [Limits and known issues](#limits-and-known-issues)
-18. [Updating from an older version](#updating-from-an-older-version)
-19. [Changelog](#changelog)
-20. [The companion repo: clipper-app](#the-companion-repo-clipper-app)
-21. [Security notes](#security-notes)
-22. [Credits](#credits)
+11. [Quality review and the quality bar](#quality-review-and-the-quality-bar)
+12. [Accurate captions and English subtitles](#accurate-captions-and-english-subtitles)
+13. [Audio polish](#audio-polish)
+14. [Viewer comments as highlights](#viewer-comments-as-highlights)
+15. [AI providers](#ai-providers)
+16. [Supported sources](#supported-sources)
+17. [Outputs](#outputs)
+18. [Live progress](#live-progress)
+19. [config.json](#configjson)
+20. [Troubleshooting](#troubleshooting)
+21. [Limits and known issues](#limits-and-known-issues)
+22. [Updating from an older version](#updating-from-an-older-version)
+23. [Changelog](#changelog)
+24. [The companion repo: clipper-app](#the-companion-repo-clipper-app)
+25. [Security notes](#security-notes)
+26. [Credits](#credits)
 
 ---
 
@@ -44,6 +48,10 @@ Turns long videos and finished live streams into **vertical (1080×1920) YouTube
 | **AI director** | The AI watches a small preview (picture **and sound**) of each finalist and returns the **exact start and end**, the funniest second, edit cues, and a title, description and tags written for that exact clip. |
 | **Exact length** | Every clip is as close as possible to the length you set (for example **58 s**), never more than 59 s. |
 | **Layouts** | **Automatic** per clip: facecam on top with gameplay below, a followed face for one person, or the whole frame on a blurred background for crowds. Always 1080×1920. |
+| **Quality control** | After rendering, the AI **watches every finished clip** and scores hook, pacing, clarity, ending and humor. Small problems (dead air at the start or end) are fixed by trimming; clips below your **quality bar** are not posted. |
+| **Accurate captions** | Each final clip is re-transcribed with a stronger speech model, the AI fixes mistakes (and can write Hindi in Roman letters), and an optional **English translation** line is shown above the captions. |
+| **Clean audio** | Noise reduction, even loudness (about -14 LUFS, the Shorts norm), and tiny fades at cuts so there are no clicks. |
+| **Viewer comments** | Timestamps in comments ("10:45 😂") are used as a crowd-sourced highlight signal (YouTube). |
 | **Edits** | Word-by-word captions at the bottom with highlighted words, emoji pop-ups, an opening headline, silence cutting, punch-in zoom with slow motion, optional stock B-roll and transitions. |
 | **Long streams** | Videos longer than 75 min use a fast mode: audio only, shortlist, then download only the chosen sections. Tested up to 4+ hours. |
 | **Sources** | YouTube, Twitch VODs, Kick VODs, direct video-file links (Drive, Dropbox…). |
@@ -73,9 +81,10 @@ flowchart TD
     N --> O[Fit window to target length]
     O --> P[Edit: cut silence, slow-mo, zoom]
     P --> Q[Layout: auto / stack / follow face / blur]
-    Q --> R[Captions, headline, emoji, B-roll, transitions]
+    Q --> R[Better captions, headline, emoji, B-roll, clean audio]
     R --> S[1080x1920 clips]
-    S --> T[GitHub Release run-N]
+    S --> V[AI reviews each clip: fix, drop, or keep]
+    V --> T[GitHub Release run-N]
     T --> U[Phone app: play, download, schedule]
 ```
 
@@ -94,7 +103,8 @@ In words:
 5. **AI first pass** (`ai_pick.py`): the 12 most promising candidates, with transcript and 2 frames each, get virality scores.
 6. **AI director** (`director.py`): the top finalists (clips + 3) get a low-quality preview with sound. The AI returns exact cuts, the funny peak, zoom and slow-motion cues, emphasis words, emoji, and title/description/tags.
 7. **Fit** each clip to your target length (`edit.py` plans the edits first so the final length is right).
-8. **Edit** (silence cuts, slow motion), choose the **layout**, then render captions, headline, emoji, optional B-roll and transitions.
+8. **Edit** (silence cuts, slow motion), choose the **layout**, then re-transcribe the final clip for accurate captions, and render captions, headline, emoji, optional B-roll, transitions and clean audio.
+9. **Review**: the AI watches each finished clip, trims small problems once, and the **quality bar** decides which clips are kept.
 
 ---
 
@@ -110,6 +120,8 @@ auto-clipper/
 ├── discover.py             # finds videos from topics, channels and searches (yt-dlp)
 ├── ai_pick.py              # AI first pass; Gemini and OpenRouter calls; learns from performance.json
 ├── director.py             # AI director: previews, exact cuts, titles, descriptions, tags
+├── review.py               # AI quality review of each finished clip (scores, trim advice, verdict)
+├── captions.py             # accurate captions: better speech model, AI proofreading, English translation
 ├── edit.py                 # silence cutting, slow motion, zoom, timeline mapping, emoji images
 ├── broll.py                # stock footage downloads (Pixabay, or Pexels if you already have a key)
 ├── progress.py             # live progress for the phone app (commit statuses)
@@ -226,6 +238,22 @@ Each is a workflow input (and a setting in the app). Defaults below are the work
 | `broll` | `off` | `off`, `auto` | Stock footage cutaways (needs AI and a Pixabay key). |
 | `transitions` | `off` | `off`, `fade`, `flash`, `slide`, `wipe`, `zoom`, `circle`, `mix` | Fades at the ends plus the style used for B-roll cutaways. |
 
+### Extra settings
+
+These travel in one workflow input called `more`, as `key=value` pairs separated by spaces (the app builds it for you). They can also be put in `config.json` or passed as `clipper.py` flags (`--review`, `--quality-gate`, ...).
+
+| Key | Default | Choices | Meaning |
+|---|---|---|---|
+| `review` | `on` | `on`, `off` | The AI watches each finished clip. |
+| `quality_gate` | `on` | `on`, `off` | Drop clips below `min_score`. |
+| `min_score` | `60` | 30–90 | Lowest overall quality score that is kept. |
+| `caption_model` | `medium` | `off`, `small`, `medium`, `large-v3` | Speech model that re-transcribes each final clip. `off` keeps the first transcript. |
+| `caption_fix` | `on` | `on`, `off` | The AI fixes caption mistakes. |
+| `caption_script` | `keep` | `keep`, `roman` | `roman` writes Hindi words in Roman letters (Hinglish). |
+| `english` | `off` | `off`, `on` | English translation line above the captions (and a `.en.srt` file). |
+| `audio` | `on` | `on`, `off` | Clean speech and even loudness. |
+| `comments` | `on` | `on`, `off` | Use viewer-comment timestamps as highlights. |
+
 Extra options available only in `config.json` or as `clipper.py` flags: `caption_margin` (default 230), `facecam_size` (default 0.26), `--long-minutes` (75), `--max-minutes` (720).
 
 ---
@@ -281,6 +309,45 @@ The log prints the decision, for example `automatic layout: blur (several people
 
 ---
 
+## Quality review and the quality bar
+
+After every clip is rendered, `review.py` sends a small preview (picture **and sound**, three clips per request) to the AI, which acts as a strict editor and returns, from 0 to 100: **hook** (first 3 seconds), **pacing**, **clarity**, **ending**, **funny** and **overall**, plus a verdict and up to three issues.
+
+- **`post`**: kept.
+- **`fix`**: if the AI says there is dead or weak material at the start or end (0.5–3 s), the clip is **trimmed and rendered again once**, then reviewed again.
+- **`drop`**, or an overall score below `min_score` (default 60): the clip is **not published**. The log says why (`dropped clip_03.mp4: quality 41 ...`).
+- If **no clip** reaches the bar, the single best one is kept and marked **below the bar**, so a run is never empty. The app shows a warning on it.
+
+The scores are stored in each clip's details (`quality`) and shown in the app. Review needs an AI key; without one every clip is kept. Turn it off with `review=off`, or switch only the dropping off with `quality_gate=off` (scores are still recorded).
+
+---
+
+## Accurate captions and English subtitles
+
+The first transcript is made quickly (so the whole video can be searched). For the **final clips only**, `captions.py` does better:
+
+1. **Re-transcribes** the finished clip's own audio with a stronger model (`caption_model`, default `medium`), so word timing and spelling are better and match the edited clip exactly. If the new model finds far fewer words, the first transcript is kept.
+2. **AI proofreading** fixes game names, character names, slang and wrong words. It must return exactly one item per word, so timing never shifts. With `caption_script=roman`, Hindi words are written in Roman letters (Hinglish) instead of Devanagari.
+3. **English translation** (`english=on`): every caption line gets a short English translation, shown smaller **above** the main caption. A `clip_XX.en.srt` file is also saved in the release, which you can upload to YouTube as a subtitle track.
+
+Highlighted words are matched by **time**, so they still work after words are re-spelled.
+
+Speed: `medium` adds roughly one to two minutes per clip on the free runner. The model (about 1.5 GB) is downloaded once and then cached by the workflow.
+
+---
+
+## Audio polish
+
+On by default (`audio=on`). The final clip's audio goes through: a high-pass filter (removes rumble), light noise reduction, gentle compression, and loudness normalization to **about -14 LUFS**, the level Shorts platforms expect, so clips do not sound quiet next to others. Where silence was cut, **15 ms fades** remove clicks. A clip that was around -22 LUFS comes out at -14 in testing.
+
+---
+
+## Viewer comments as highlights
+
+For YouTube videos, `comments=on` reads the top ~300 comments and looks for timestamps like `10:45` or `1:02:03`. Each one adds weight (more for liked comments) to the seconds around it, as a signal about as strong as a chat spike. It only changes **which moments are considered**; the AI and director still decide. It needs at least 3 timestamps to count, and skips quietly if comments are off or unavailable.
+
+---
+
 ## AI providers
 
 The AI is optional. Without any key the clipper still works using sound, chat and keyword scores (no director, no AI titles).
@@ -317,13 +384,14 @@ Each run publishes a **Release** named `run-<number>` containing:
 
 - `<videoid>_clip_01.mp4`, `..._clip_02.mp4`, and so on: 1080×1920 H.264/AAC, ready for Shorts.
 - `index.json`: the details of every clip (also in the release notes, which is what the app reads).
+- `<videoid>_clip_01.en.srt`: English subtitles (only when `english=on`).
 - `<videoid>_facecam_check.jpg`: what the facecam detector saw.
 
 The **10 newest** releases are kept; older ones are deleted automatically. A 3-day backup is also stored as a workflow artifact.
 
 ### Clip details (`index.json`)
 
-`file`, `source`, `source_title`, `channel`, `source_duration`, `start`, `end`, `length`, `score`, `virality`, `virality_detail`, `reason`, `visual`, `hook`, `layout` (`stack`, `face`, `blur`, `center`), `game`, `ai_titles` (up to 5), `ai_title`, `ai_description`, `ai_tags`, `edits` (`cuts`, `slowmo`, `zoom`, `emoji`, `highlighted`), `broll`, `topics`.
+`file`, `source`, `source_title`, `channel`, `source_duration`, `start`, `end`, `length`, `score`, `virality`, `virality_detail`, `reason`, `visual`, `hook`, `layout` (`stack`, `face`, `blur`, `center`), `game`, `ai_titles` (up to 5), `ai_title`, `ai_description`, `ai_tags`, `edits` (`cuts`, `slowmo`, `zoom`, `emoji`, `highlighted`, `audio_polish`), `captions` (`model`, `fixed`, `english`), `quality` (`hook`, `pacing`, `clarity`, `ending`, `funny`, `overall`, `verdict`, `issues`, `fixed`, `passed`, `below_bar`), `broll`, `topics`.
 
 ---
 
@@ -386,6 +454,10 @@ Keep keys unique. A duplicated key silently uses the last value.
 | `Save processed list` fails with `rejected (fetch first)` | Fixed: it now pulls and retries, and never fails the run. |
 | Clips are not 58 s | Set `length_mode: target`. Very short sources, or moments near the end of the video, can give shorter clips. |
 | Captions show empty boxes | The Noto font is missing. The workflow installs `fonts-noto-core`; install it when running locally. |
+| `captions: could not use the medium model` | The model could not be downloaded or ran out of memory. Set `caption_model=small` (or `off`). The first transcript is used meanwhile. |
+| `quality review: not available, keeping every clip` | No working AI key, or the AI returned nothing. Check the `Quality review` lines above it for the reason. |
+| A clip says "below your quality bar" | None reached `min_score`, so the best was kept. Lower `min_score`, or look at the issues it lists. |
+| `viewer comments: could not read them` | Comments are disabled or YouTube blocked the request. Harmless; the other signals are used. |
 | Progress bar missing in the app | The workflow needs `permissions: statuses: write` (present in the current `clip.yml`). |
 
 ---
@@ -393,7 +465,8 @@ Keep keys unique. A duplicated key silently uses the last value.
 ## Limits and known issues
 
 - **GitHub Actions minutes:** public repos are free and unlimited; private repos get 2,000 free minutes a month. A run takes roughly 15–60 minutes depending on length and the speech model.
-- **Run time limit:** 300 minutes per run.
+- **Run time limit:** 300 minutes per run. The better captions and the quality review add a few minutes per clip.
+- **Workflow inputs:** GitHub allows at most 25. The newest settings travel together in the single `more` input.
 - **Clips are kept for the 10 newest runs**, then deleted.
 - **Face detection** was built to avoid game characters but is the weakest part. Set the facecam corner by hand when in doubt. It cannot tell which of several people is speaking.
 - **The facecam on top** is cropped from a small overlay, so it can look soft when scaled up to 1080 wide.
@@ -407,7 +480,7 @@ Keep keys unique. A duplicated key silently uses the last value.
 
 Replace these files in `auto-clipper`:
 
-`clipper.py`, `ai_pick.py`, `pipeline.py`, `edit.py`, `director.py`, `progress.py`, `broll.py`, `discover.py`, `requirements.txt`, `.github/workflows/clip.yml`, and the new `README.md`.
+`clipper.py`, `ai_pick.py`, `pipeline.py`, `edit.py`, `director.py`, `review.py`, `captions.py`, `progress.py`, `broll.py`, `discover.py`, `requirements.txt`, `.github/workflows/clip.yml`, and the new `README.md`.
 
 Then:
 
@@ -420,6 +493,13 @@ Then:
 ## Changelog
 
 **Latest**
+- **Quality control:** the AI reviews every finished clip, trims small problems once, and a **quality bar** keeps weak clips from being posted.
+- **Accurate captions:** final clips are re-transcribed with a stronger model, proofread by the AI, optionally in Roman letters, with an optional **English subtitle** line and `.en.srt` file.
+- **Audio polish:** cleaner speech, about -14 LUFS loudness, click-free cuts.
+- **Viewer-comment highlights:** timestamps in comments guide which moments are considered.
+- Clip details now include `quality` and `captions`; the app shows them.
+
+**Earlier (previous release)**
 - **Exact length:** `length_mode: target` makes clips as close to your seconds as possible (up to 59) after silence cuts and slow motion.
 - **Automatic layout:** facecam gives stack, one person gives follow the face, a crowd or unclear scene gives the whole frame on blur.
 - **Follow the face works without a fixed facecam** by tracking one person continuously.
