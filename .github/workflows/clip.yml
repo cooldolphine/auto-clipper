@@ -88,6 +88,10 @@ on:
         description: "Clip length: target (as close to the length as possible) or ai (AI decides, up to the length)"
         required: false
         default: "target"
+      more:
+        description: "Extra settings as key=value pairs (review, quality_gate, min_score, caption_model, caption_fix, caption_script, english, audio, comments)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -112,6 +116,11 @@ jobs:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: |
           if [ -n "$YT_COOKIES" ]; then echo "$YT_COOKIES" > cookies.txt; fi
+      - name: Cache speech models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-models-${{ runner.os }}-v1
       - name: Run clipper
         env:
           RUN_URLS: ${{ inputs.urls }}
@@ -135,6 +144,7 @@ jobs:
           RUN_EMOJI: ${{ inputs.emoji }}
           RUN_FACECAM: ${{ inputs.facecam }}
           RUN_LENGTH_MODE: ${{ inputs.length_mode }}
+          RUN_MORE: ${{ inputs.more }}
           GITHUB_TOKEN: ${{ github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
