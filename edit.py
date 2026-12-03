@@ -146,7 +146,9 @@ def assemble(video, out_path, ss, length, tl):
     for i, (s, e, sp) in enumerate(tl.segments):
         parts.append(f"[s{i}]trim=start={s:.3f}:end={e:.3f},setpts=(PTS-STARTPTS)/{sp}[v{i}]")
         if audio:
-            parts.append(f"[t{i}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS" + (f",atempo={sp}" if sp != 1 else "") + f"[a{i}]")
+            seg_len = (e - s) / sp
+            fades = (",afade=t=in:st=0:d=0.015" if i > 0 else "") + (f",afade=t=out:st={max(0.0, seg_len - 0.015):.3f}:d=0.015" if i < n - 1 else "")
+            parts.append(f"[t{i}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS" + (f",atempo={sp}" if sp != 1 else "") + fades + f"[a{i}]")  # tiny fades: no clicks at cuts
     inputs = "".join(f"[v{i}]" + (f"[a{i}]" if audio else "") for i in range(n))
     parts.append(f"{inputs}concat=n={n}:v=1:a={1 if audio else 0}[vo]" + ("[ao]" if audio else ""))
     cmd = ["ffmpeg", "-y", "-v", "error", "-ss", str(ss), "-t", str(length), "-i", str(Path(video).resolve()),
@@ -186,3 +188,15 @@ def emoji_file(emoji, workdir):
     except Exception:
         pass
     return None
+
+
+def audio_chain(polish, length, fades=False):
+    """Audio filters for the final clip: cleaner speech, even loudness (about -14 LUFS, the Shorts norm)."""
+    f = []
+    if polish:
+        f += ["highpass=f=70", "afftdn=nr=10:nf=-35",
+              "acompressor=threshold=-20dB:ratio=2.5:attack=8:release=150:makeup=2",
+              "loudnorm=I=-14:TP=-1.5:LRA=11"]
+    if fades:
+        f += ["afade=t=in:st=0:d=0.3", f"afade=t=out:st={max(0.0, length - 0.3):.2f}:d=0.3"]
+    return ",".join(f) or None
