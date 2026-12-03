@@ -62,6 +62,12 @@ if os.environ.get("RUN_NUM"):
     cfg["clips_per_video"] = int(os.environ["RUN_NUM"])
 if os.environ.get("RUN_LENGTH"):
     cfg["clip_length_seconds"] = int(os.environ["RUN_LENGTH"])
+MORE_KEYS = {"review", "quality_gate", "min_score", "caption_model", "caption_fix", "caption_script", "english", "audio", "comments"}
+for kv in re.split(r"[,\s]+", os.environ.get("RUN_MORE", "")):  # extra settings from the app, as key=value
+    if "=" in kv:
+        k, v = kv.split("=", 1)
+        if k in MORE_KEYS and re.fullmatch(r"[\w.-]{1,20}", v):
+            cfg[k] = v
 if os.environ.get("RUN_HEIGHT"):
     cfg["max_height"] = int(os.environ["RUN_HEIGHT"])
 if os.environ.get("RUN_VIDEOS"):
@@ -112,6 +118,15 @@ for i, v in enumerate(videos):
         "--ai", cfg.get("ai", "on"),
         "--director", cfg.get("director", "on"),
         "--facecam", cfg.get("facecam", "auto"),
+        "--review", cfg.get("review", "on"),
+        "--quality-gate", cfg.get("quality_gate", "on"),
+        "--min-score", str(cfg.get("min_score", 60)),
+        "--caption-model", cfg.get("caption_model", "medium"),
+        "--caption-fix", cfg.get("caption_fix", "on"),
+        "--caption-script", cfg.get("caption_script", "keep"),
+        "--english", cfg.get("english", "off"),
+        "--audio", cfg.get("audio", "on"),
+        "--comments", cfg.get("comments", "on"),
         "--facecam-size", str(cfg.get("facecam_size", 0.26)),
         "--punch", cfg.get("punch", "on"),
         "--cut-silence", cfg.get("cut_silence", "on"),
@@ -150,6 +165,9 @@ items = []
 for c in run_clips:
     flat = c["file"].replace("/", "_")
     shutil.copy2(Path("output") / c["file"], rel / flat)
+    srt = Path("output") / c["file"].replace(".mp4", ".en.srt")  # English subtitles, if made
+    if srt.exists():
+        shutil.copy2(srt, rel / flat.replace(".mp4", ".en.srt"))
     items.append({**c, "file": flat, "topics": [] if urls else (cfg.get("topics") or cfg.get("queries") or [])})
 for v in videos:
     chk = Path("output") / v["id"] / "facecam_check.jpg"
